@@ -3,6 +3,7 @@
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Generator, Optional, Union
 import os
+import time
 
 # Third Party
 from vllm.config import (
@@ -281,6 +282,7 @@ class ReqMeta:
         load_spec: Optional[LoadSpec] = None,
         discard_partial_chunks: bool = True,
         save_decode_cache: bool = False,
+        allow_skip_unfilled_tail_save: bool = True,
     ) -> Optional["ReqMeta"]:
         """Create the request metadata from a request tracker.
 
@@ -291,6 +293,9 @@ class ReqMeta:
             load_spec (Optional[LoadSpec]): the load spec for KV cache loading.
             discard_partial_chunks (bool): whether to discard partial chunks.
             save_decode_cache (bool): whether to save the cache in decode phase.
+            allow_skip_unfilled_tail_save (bool): whether an incrementally
+                extended prompt may skip saving when it has not crossed the
+                next LMCache chunk boundary yet.
 
         Returns:
             the request metadata if we need to perform load/save
@@ -319,7 +324,11 @@ class ReqMeta:
 
         skip_save = tracker.disagg_spec is None and (
             tracker.skip_save
-            or (tracker.num_saved_tokens > 0 and input_token_len < chunk_boundary)
+            or (
+                tracker.num_saved_tokens > 0
+                and input_token_len < chunk_boundary
+                and allow_skip_unfilled_tail_save
+            )
             or (tracker.is_decode_phase and not save_decode_cache)
             or request_skip
         )
@@ -607,6 +616,8 @@ class LMCacheConnectorV1Impl:
         self.layerwise_retrievers: list[
             Generator[Optional[torch.Tensor], None, None]
         ] = []
+        self._layerwise_retriever_request_ids: list[str] = []
+        self._kv_transfer_done_timestamps: dict[str, float] = {}
         self._stats_monitor = LMCStatsMonitor.GetOrCreate()
         if role == KVConnectorRole.SCHEDULER:
             # Create lookup client using factory
@@ -671,6 +682,11 @@ class LMCacheConnectorV1Impl:
 
         self._lmcache_chunk_size = config.chunk_size
         self._save_decode_cache = config.save_decode_cache
+        self._allow_skip_unfilled_tail_save = (
+            vllm_config.kv_transfer_config.get_from_extra_config(
+                "allow_skip_unfilled_tail_save", True
+            )
+        )
 
         self.skip_last_n_tokens = vllm_config.kv_transfer_config.get_from_extra_config(
             "skip_last_n_tokens", 0
@@ -821,6 +837,7 @@ class LMCacheConnectorV1Impl:
         self.lmcache_engine.post_init(kvcaches=kvcaches)
 
         self.layerwise_retrievers = []
+        self._layerwise_retriever_request_ids = []
 
         for idx, request in enumerate(metadata.requests):
             if request.load_spec is None:
@@ -871,6 +888,7 @@ class LMCacheConnectorV1Impl:
                     next(layerwise_retriever)
                     next(layerwise_retriever)
                     self.layerwise_retrievers.append(layerwise_retriever)
+                    self._layerwise_retriever_request_ids.append(request.req_id)
             else:
                 ret_token_mask = self.lmcache_engine.retrieve(
                     tokens[:lmcache_cached_tokens],
@@ -897,6 +915,8 @@ class LMCacheConnectorV1Impl:
                         num_retrieved_tokens,
                         num_expected_tokens,
                     )
+                else:
+                    self._kv_transfer_done_timestamps[request.req_id] = time.monotonic()
 
             self._stats_monitor.update_interval_vllm_hit_tokens(
                 request.load_spec.vllm_cached_tokens
@@ -917,13 +937,18 @@ class LMCacheConnectorV1Impl:
             logger.debug(f"Waiting for layer {self.current_layer} to be loaded")
 
         # Wait for the layer to be loaded
-        for layerwise_retriever in self.layerwise_retrievers:
+        for request_id, layerwise_retriever in zip(
+            self._layerwise_retriever_request_ids,
+            self.layerwise_retrievers,
+            strict=True,
+        ):
             ret_token_mask = next(layerwise_retriever)
 
             if self.current_layer == self.num_layers - 1:
                 assert ret_token_mask is not None
                 num_retrieved_tokens = ret_token_mask.sum().item()
                 logger.info(f"Retrieved {num_retrieved_tokens} tokens")
+                self._kv_transfer_done_timestamps[request_id] = time.monotonic()
 
         return
 
@@ -1134,6 +1159,14 @@ class LMCacheConnectorV1Impl:
     ) -> tuple[Optional[set[str]], Optional[set[str]]]:
         return None, None
 
+    @_lmcache_nvtx_annotate
+    def take_kv_transfer_done_timestamps(self) -> Optional[dict[str, float]]:
+        if not self._kv_transfer_done_timestamps:
+            return None
+        timestamps = self._kv_transfer_done_timestamps
+        self._kv_transfer_done_timestamps = {}
+        return timestamps
+
     ###################
     # Scheduler side APIs
     ####################
@@ -1159,6 +1192,10 @@ class LMCacheConnectorV1Impl:
         if self.kv_role == "kv_producer" and not hasattr(
             self.lookup_client, "supports_producer_reuse"
         ):
+            request.lmcache_hit_tokens = 0
+            request.lmcache_total_prompt_tokens = request.num_tokens
+            request.lmcache_need_to_load_tokens = 0
+            request.lmcache_hit_rate = 0.0
             return 0
 
         self._requests_priority[request.request_id] = getattr(request, "priority", 0)
@@ -1176,6 +1213,7 @@ class LMCacheConnectorV1Impl:
         request_configs = extract_request_configs(request.sampling_params)
         if self.skip_last_n_tokens > 0:
             token_ids = token_ids[: -self.skip_last_n_tokens]
+        total_prompt_tokens = len(token_ids)
 
         lookup_id = request.request_id
 
@@ -1186,6 +1224,10 @@ class LMCacheConnectorV1Impl:
         )
 
         if num_external_hit_tokens is None:
+            request.lmcache_hit_tokens = 0
+            request.lmcache_total_prompt_tokens = total_prompt_tokens
+            request.lmcache_need_to_load_tokens = 0
+            request.lmcache_hit_rate = 0.0
             logger.info(
                 "Reqid: %s, Total tokens %d, LMCache hit tokens: None.",
                 request.request_id,
@@ -1202,6 +1244,15 @@ class LMCacheConnectorV1Impl:
         # In, full-prompt-hit case, we need to recompute the last token
         if num_external_hit_tokens == request.num_tokens:
             need_to_allocate -= 1
+
+        request.lmcache_hit_tokens = num_external_hit_tokens
+        request.lmcache_total_prompt_tokens = total_prompt_tokens
+        request.lmcache_need_to_load_tokens = max(0, need_to_allocate)
+        request.lmcache_hit_rate = (
+            num_external_hit_tokens / total_prompt_tokens
+            if total_prompt_tokens > 0
+            else 0.0
+        )
 
         logger.info(
             "Reqid: %s, Total tokens %d, LMCache hit tokens: %d, need to load: %d",
@@ -1346,6 +1397,7 @@ class LMCacheConnectorV1Impl:
                 load_spec=load_spec,
                 discard_partial_chunks=self._discard_partial_chunks,
                 save_decode_cache=self._save_decode_cache,
+                allow_skip_unfilled_tail_save=self._allow_skip_unfilled_tail_save,
             )
             if req_meta is not None:
                 meta.add_request(req_meta)
@@ -1366,6 +1418,8 @@ class LMCacheConnectorV1Impl:
                     self._lmcache_chunk_size,
                     load_spec=None,
                     discard_partial_chunks=self._discard_partial_chunks,
+                    save_decode_cache=self._save_decode_cache,
+                    allow_skip_unfilled_tail_save=self._allow_skip_unfilled_tail_save,
                 )
                 if req_meta is not None:
                     meta.add_request(req_meta)
@@ -1395,6 +1449,7 @@ class LMCacheConnectorV1Impl:
                 load_spec=None,
                 discard_partial_chunks=self._discard_partial_chunks,
                 save_decode_cache=self._save_decode_cache,
+                allow_skip_unfilled_tail_save=self._allow_skip_unfilled_tail_save,
             )
             if req_meta is not None:
                 meta.add_request(req_meta)
