@@ -44,7 +44,12 @@ class StorageBackendInterface(metaclass=abc.ABCMeta):
         self.dst_device = dst_device
 
     @abc.abstractmethod
-    def contains(self, key: CacheEngineKey, pin: bool = False) -> bool:
+    def contains(
+        self,
+        key: CacheEngineKey,
+        pin: bool = False,
+        deadline_ns: Optional[int] = None,
+    ) -> bool:
         """
         Check whether key is in the storage backend.
 
@@ -264,6 +269,7 @@ class StorageBackendInterface(metaclass=abc.ABCMeta):
         keys: List[CacheEngineKey],
         pin: bool = False,
         stop_after_first_not_exits: bool = True,
+        deadline_ns: Optional[int] = None,
     ) -> List[bool]:
         """
         Check whether the keys are in the storage backend.
@@ -279,7 +285,17 @@ class StorageBackendInterface(metaclass=abc.ABCMeta):
 
         :return: Return a bool list, True if the key exists, False otherwise.
         """
-        raise NotImplementedError
+        contains_res = []
+        for key in keys:
+            exists = self.contains(key, pin, deadline_ns=deadline_ns)
+            if exists:
+                contains_res.append(True)
+            elif stop_after_first_not_exits:
+                contains_res.extend([False] * (len(keys) - len(contains_res)))
+                break
+            else:
+                contains_res.append(False)
+        return contains_res
 
 
 class AllocatorBackendInterface(StorageBackendInterface):

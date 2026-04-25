@@ -14,6 +14,7 @@ from typing import (
 import asyncio
 import functools
 import threading
+import time
 
 # Third Party
 import torch
@@ -47,6 +48,10 @@ if TYPE_CHECKING:
     )
 
 logger = init_logger(__name__)
+
+
+def _deadline_expired(deadline_ns: Optional[int]) -> bool:
+    return deadline_ns is not None and time.perf_counter_ns() >= deadline_ns
 
 
 # Helper function to get the class name of the backend
@@ -602,6 +607,7 @@ class StorageManager:
         key: CacheEngineKey,
         search_range: Optional[List[str]] = None,
         pin: bool = False,
+        deadline_ns: Optional[int] = None,
     ) -> Optional[str]:
         """
         Check whether the key exists in the storage backend.
@@ -619,6 +625,8 @@ class StorageManager:
         """
 
         for backend_name, backend in self.storage_backends.items():
+            if _deadline_expired(deadline_ns):
+                return None
             if search_range and backend_name not in search_range:
                 continue
 
@@ -626,7 +634,7 @@ class StorageManager:
             if backend_name == "PDBackend":
                 pin = False
 
-            if backend.contains(key, pin):
+            if backend.contains(key, pin, deadline_ns=deadline_ns):
                 return backend_name
 
         return None
@@ -637,6 +645,7 @@ class StorageManager:
         search_range: Optional[List[str]] = None,
         pin: bool = False,
         stop_after_first_not_exits: bool = True,
+        deadline_ns: Optional[int] = None,
     ) -> List[bool]:
         """
         Check whether the key exists in the storage backend.
@@ -671,14 +680,22 @@ class StorageManager:
                 if (
                     search_range is None or search_range[0] == backend_name
                 ) and backend.support_batched_contains():
+                    if _deadline_expired(deadline_ns):
+                        return [False] * len(keys)
                     return backend.batched_contains(
-                        keys, pin, stop_after_first_not_exits
+                        keys,
+                        pin,
+                        stop_after_first_not_exits,
+                        deadline_ns=deadline_ns,
                     )
 
         # default implementation
         contains_res = []
         for key in keys:
-            res = self.contains(key, search_range, pin)
+            if _deadline_expired(deadline_ns):
+                contains_res.extend([False] * (len(keys) - len(contains_res)))
+                break
+            res = self.contains(key, search_range, pin, deadline_ns=deadline_ns)
             if res is not None:
                 contains_res.append(True)
             else:

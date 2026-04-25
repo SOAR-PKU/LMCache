@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
+import argparse
 import socket
 import threading
 import time
@@ -17,17 +18,24 @@ from lmcache.v1.protocol import (
     ServerReturnCode,
 )
 from lmcache.v1.server.storage_backend import CreateStorageBackend
+from lmcache.v1.server.storage_backend.local_backend import LMSLocalBackendConfig
 
 logger = init_logger(__name__)
 
 
 class LMCacheServer:
-    def __init__(self, host, port, device):
+    def __init__(
+        self,
+        host,
+        port,
+        device,
+        backend_config: LMSLocalBackendConfig | None = None,
+    ):
         self.host = host
         self.port = port
-        # self.data_store = {}
-        self.data_store = CreateStorageBackend(device)
+        self.data_store = CreateStorageBackend(device, backend_config)
         self.server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.server_socket.bind((host, port))
         self.server_socket.listen()
 
@@ -39,6 +47,15 @@ class LMCacheServer:
                 return None
             data.extend(packet)
         return data
+
+    def drain_all(self, client_socket, n, chunk_size=4 * 1024 * 1024):
+        remaining = n
+        while remaining > 0:
+            packet = client_socket.recv(min(chunk_size, remaining))
+            if not packet:
+                return False
+            remaining -= len(packet)
+        return True
 
     def handle_client(self, client_socket):
         try:
@@ -52,13 +69,35 @@ class LMCacheServer:
                 match meta.command:
                     case ClientCommand.PUT:
                         t0 = time.perf_counter()
+                        reservation = self.data_store.prepare_put(
+                            meta.key, meta.length
+                        )
+                        if not reservation.admitted:
+                            drained = self.drain_all(client_socket, meta.length)
+                            t1 = time.perf_counter()
+                            logger.warning(
+                                "Rejected PUT key=%s length=%s reason=%s "
+                                "drained=%s drain_time=%s",
+                                meta.key.to_string(),
+                                meta.length,
+                                reservation.reject_reason,
+                                drained,
+                                t1 - t0,
+                            )
+                            if not drained:
+                                break
+                            continue
+
                         s = self.receive_all(client_socket, meta.length)
                         t1 = time.perf_counter()
-                        self.data_store.put(meta, s)
+                        if s is None:
+                            self.data_store.abort_put(reservation)
+                            break
+                        committed = self.data_store.commit_put(reservation, meta, s)
                         t2 = time.perf_counter()
                         logger.debug(
                             f"Time to receive data: {t1 - t0}, time to store "
-                            f"data: {t2 - t1}"
+                            f"data: {t2 - t1}, committed: {committed}"
                         )
 
                     case ClientCommand.GET:
@@ -148,21 +187,39 @@ class LMCacheServer:
 
 
 def main():
-    # Standard
-    import sys
+    parser = argparse.ArgumentParser(description="Run LMCache v1 server")
+    parser.add_argument("host")
+    parser.add_argument("port", type=int)
+    parser.add_argument("storage", nargs="?", default="cpu")
+    parser.add_argument("--max-cache-size-gb", type=float, default=None)
+    parser.add_argument("--cache-policy", default="LRU")
+    parser.add_argument("--evict-batch-size", type=int, default=16)
+    touch_on_get_group = parser.add_mutually_exclusive_group()
+    touch_on_get_group.add_argument(
+        "--touch-on-get", dest="touch_on_get", action="store_true"
+    )
+    touch_on_get_group.add_argument(
+        "--no-touch-on-get", dest="touch_on_get", action="store_false"
+    )
+    touch_on_exists_group = parser.add_mutually_exclusive_group()
+    touch_on_exists_group.add_argument(
+        "--touch-on-exists", dest="touch_on_exists", action="store_true"
+    )
+    touch_on_exists_group.add_argument(
+        "--no-touch-on-exists", dest="touch_on_exists", action="store_false"
+    )
+    parser.set_defaults(touch_on_get=True, touch_on_exists=False)
+    args = parser.parse_args()
 
-    if len(sys.argv) not in [3, 4]:
-        logger.error(f"Usage: {sys.argv[0]} <host> <port> <storage>(default:cpu)")
-        exit(1)
+    backend_config = LMSLocalBackendConfig.from_gb(
+        args.max_cache_size_gb,
+        cache_policy=args.cache_policy,
+        evict_batch_size=args.evict_batch_size,
+        touch_on_get=args.touch_on_get,
+        touch_on_exists=args.touch_on_exists,
+    )
 
-    host = sys.argv[1]
-    port = int(sys.argv[2])
-    if len(sys.argv) == 4:
-        device = sys.argv[3]
-    else:
-        device = "cpu"
-
-    server = LMCacheServer(host, port, device)
+    server = LMCacheServer(args.host, args.port, args.storage, backend_config)
     server.run()
 
 

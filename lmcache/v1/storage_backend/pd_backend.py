@@ -271,7 +271,14 @@ class PDBackend(AllocatorBackendInterface):
 
     # NOTE(Jiayi): If two requests have overlapped keys, will
     # the later one cause any problems here?
-    def contains(self, key: CacheEngineKey, pin: bool = False) -> bool:
+    def contains(
+        self,
+        key: CacheEngineKey,
+        pin: bool = False,
+        deadline_ns: Optional[int] = None,
+    ) -> bool:
+        if deadline_ns is not None and time.perf_counter_ns() >= deadline_ns:
+            return False
         assert isinstance(key, CacheEngineKey)
         with self.data_lock:
             if mem_obj := self.data.get(key, None):

@@ -143,6 +143,31 @@ _CONFIG_DEFINITIONS: dict[str, dict[str, Any]] = {
         "env_converter": str,
     },
     "remote_serde": {"type": Optional[str], "default": "naive", "env_converter": str},
+    "remote_lmserver_max_cpu_size": {
+        "type": Optional[float],
+        "default": None,
+        "env_converter": float,
+    },
+    "remote_lmserver_cache_policy": {
+        "type": str,
+        "default": "LRU",
+        "env_converter": str,
+    },
+    "remote_lmserver_evict_batch_size": {
+        "type": int,
+        "default": 16,
+        "env_converter": int,
+    },
+    "remote_lmserver_touch_on_get": {
+        "type": bool,
+        "default": True,
+        "env_converter": _to_bool,
+    },
+    "remote_lmserver_touch_on_exists": {
+        "type": bool,
+        "default": False,
+        "env_converter": _to_bool,
+    },
     # Feature toggles
     "use_layerwise": {
         "type": bool,
@@ -473,6 +498,19 @@ def _create_config_class():
 
 def _validate_config(self):
     """Validate configuration"""
+    if not isinstance(self.remote_lmserver_max_cpu_size, (float, int, type(None))):
+        raise ValueError(
+            "remote_lmserver_max_cpu_size must be a float/int in GB or None"
+        )
+
+    remote_lmserver_cache_policy = self.remote_lmserver_cache_policy.strip().upper()
+    if remote_lmserver_cache_policy != "LRU":
+        raise ValueError("remote_lmserver_cache_policy currently only supports LRU")
+    self.remote_lmserver_cache_policy = remote_lmserver_cache_policy
+
+    if self.remote_lmserver_evict_batch_size < 1:
+        raise ValueError("remote_lmserver_evict_batch_size must be >= 1")
+
     # auto-adjust save_unfull_chunk for async loading to prevent CPU fragmentation
     if self.enable_async_loading or self.use_layerwise:
         logger.warning(
@@ -520,8 +558,12 @@ def _log_config(self):
     config_dict = {}
     for name in _CONFIG_DEFINITIONS:
         value = getattr(self, name)
-        if name in ["max_local_cpu_size", "max_local_disk_size"]:
-            value = f"{value} GB"
+        if name in [
+            "max_local_cpu_size",
+            "max_local_disk_size",
+            "remote_lmserver_max_cpu_size",
+        ]:
+            value = "unlimited" if value is None else f"{value} GB"
         config_dict[name] = value
 
     logger.info(f"LMCache Configuration: {config_dict}")

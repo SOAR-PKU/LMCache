@@ -98,7 +98,14 @@ class LocalCPUBackend(AllocatorBackendInterface):
     def __str__(self):
         return self.__class__.__name__
 
-    def contains(self, key: CacheEngineKey, pin: bool = False) -> bool:
+    def contains(
+        self,
+        key: CacheEngineKey,
+        pin: bool = False,
+        deadline_ns: Optional[int] = None,
+    ) -> bool:
+        if deadline_ns is not None and time.perf_counter_ns() >= deadline_ns:
+            return False
         with self.cpu_lock:
             if key not in self.hot_cache:
                 return False

@@ -167,7 +167,14 @@ class LMCServerConnector(RemoteConnector):
     async def list(self) -> List[str]:
         pass
 
+    def close_sync(self):
+        try:
+            self.client_socket.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.client_socket.close()
+
     async def close(self):
         async with self.async_socket_lock:
-            self.client_socket.close()
+            self.close_sync()
         logger.info("Closed the lmserver connection")

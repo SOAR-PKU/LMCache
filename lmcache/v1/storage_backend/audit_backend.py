@@ -57,12 +57,17 @@ class AuditBackend(StorageBackendInterface):
                 log_msg += f"|Result:{result}"
             self.logger.info(log_msg)
 
-    def contains(self, key: CacheEngineKey, pin: bool = False) -> bool:
+    def contains(
+        self,
+        key: CacheEngineKey,
+        pin: bool = False,
+        deadline_ns: Optional[int] = None,
+    ) -> bool:
         """Check key existence with audit logging."""
         self.logger.debug(f"[AUDIT_BACKEND] Checking contains for key: {key}")
         start_time = time.perf_counter()
         try:
-            result = self.real_backend.contains(key, pin)
+            result = self.real_backend.contains(key, pin, deadline_ns=deadline_ns)
             self._log_operation("CONTAINS", start_time, key, True, result)
             return result
         except Exception as e:

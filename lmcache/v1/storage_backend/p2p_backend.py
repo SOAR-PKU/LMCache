@@ -457,7 +457,12 @@ class P2PBackend(StorageBackendInterface):
     ############################################################
 
     # NOTE: synchronous contain is not supported for now.
-    def contains(self, key: CacheEngineKey, pin: bool = False) -> bool:
+    def contains(
+        self,
+        key: CacheEngineKey,
+        pin: bool = False,
+        deadline_ns: Optional[int] = None,
+    ) -> bool:
         return False
 
     # NOTE: put-related functions are not supported for now.

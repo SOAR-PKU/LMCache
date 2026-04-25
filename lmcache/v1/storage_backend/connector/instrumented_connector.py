@@ -68,6 +68,9 @@ class InstrumentedRemoteConnector(RemoteConnector):
     async def close(self) -> None:
         await self._connector.close()
 
+    def close_sync(self) -> None:
+        self._connector.close_sync()
+
     def getWrappedConnector(self) -> RemoteConnector:
         return self._connector
 

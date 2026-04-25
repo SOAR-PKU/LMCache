@@ -3,6 +3,9 @@
 from pathlib import Path
 import os
 
+# Third Party
+import pytest
+
 # First Party
 from lmcache.v1.config import LMCacheEngineConfig
 
@@ -108,3 +111,63 @@ def test_update_config_from_env_error_handling():
     del os.environ["LMCACHE_CHUNK_SIZE"]
     del os.environ["LMCACHE_EXTRA_CONFIG"]
     del os.environ["LMCACHE_CONTROLLER_PULL_URL"]
+
+
+def test_remote_lmserver_config_defaults():
+    config = LMCacheEngineConfig.from_defaults()
+
+    assert config.remote_lmserver_max_cpu_size is None
+    assert config.remote_lmserver_cache_policy == "LRU"
+    assert config.remote_lmserver_evict_batch_size == 16
+    assert config.remote_lmserver_touch_on_get is True
+    assert config.remote_lmserver_touch_on_exists is False
+
+
+def test_remote_lmserver_config_from_dict():
+    config = LMCacheEngineConfig.from_dict(
+        {
+            "remote_lmserver_max_cpu_size": "12.5",
+            "remote_lmserver_cache_policy": "lru",
+            "remote_lmserver_evict_batch_size": "8",
+            "remote_lmserver_touch_on_get": "false",
+            "remote_lmserver_touch_on_exists": "true",
+        }
+    )
+
+    assert config.remote_lmserver_max_cpu_size == 12.5
+    assert config.remote_lmserver_cache_policy == "LRU"
+    assert config.remote_lmserver_evict_batch_size == 8
+    assert config.remote_lmserver_touch_on_get is False
+    assert config.remote_lmserver_touch_on_exists is True
+
+
+def test_remote_lmserver_config_from_file(tmp_path):
+    config_path = tmp_path / "lmcache.yaml"
+    config_path.write_text(
+        "\n".join(
+            [
+                "remote_lmserver_max_cpu_size: 30.0",
+                "remote_lmserver_cache_policy: LRU",
+                "remote_lmserver_evict_batch_size: 4",
+                "remote_lmserver_touch_on_get: false",
+                "remote_lmserver_touch_on_exists: true",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    config = LMCacheEngineConfig.from_file(config_path)
+
+    assert config.remote_lmserver_max_cpu_size == 30.0
+    assert config.remote_lmserver_cache_policy == "LRU"
+    assert config.remote_lmserver_evict_batch_size == 4
+    assert config.remote_lmserver_touch_on_get is False
+    assert config.remote_lmserver_touch_on_exists is True
+
+
+def test_remote_lmserver_config_validation():
+    with pytest.raises(ValueError, match="remote_lmserver_cache_policy"):
+        LMCacheEngineConfig.from_dict({"remote_lmserver_cache_policy": "LFU"})
+
+    with pytest.raises(ValueError, match="remote_lmserver_evict_batch_size"):
+        LMCacheEngineConfig.from_dict({"remote_lmserver_evict_batch_size": 0})

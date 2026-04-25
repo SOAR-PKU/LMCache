@@ -2,17 +2,23 @@
 # First Party
 from lmcache.logging import init_logger
 from lmcache.v1.server.storage_backend.abstract_backend import LMSBackendInterface
-from lmcache.v1.server.storage_backend.local_backend import LMSLocalBackend
+from lmcache.v1.server.storage_backend.local_backend import (
+    LMSLocalBackend,
+    LMSLocalBackendConfig,
+)
 
 logger = init_logger(__name__)
 
 
-def CreateStorageBackend(device: str) -> LMSBackendInterface:
+def CreateStorageBackend(
+    device: str,
+    config: LMSLocalBackendConfig | None = None,
+) -> LMSBackendInterface:
     match device:
         case "cpu":
             # cpu only
             logger.info("Initializing cpu-only cache server")
-            return LMSLocalBackend()
+            return LMSLocalBackend(config=config)
         case _:
             raise ValueError(f"Unsupported device: {device}")
         # TODO(Jiayi): please implement hierarchical remote storage

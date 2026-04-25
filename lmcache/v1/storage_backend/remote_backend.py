@@ -129,10 +129,45 @@ class RemoteBackend(StorageBackendInterface):
             logger.warning(f"Failed to initialize/re-establish remote connection: {e}")
             self.connection = None
 
-    def contains(self, key: CacheEngineKey, pin: bool = False) -> bool:
+    def _mark_connection_failed(self) -> None:
+        with self.lock:
+            old_connection = self.connection
+            self.connection = None
+            self.failure_time = time.time() - self.min_reconnect_interval
+
+        if old_connection is None:
+            return
+
+        close_sync = getattr(old_connection, "close_sync", None)
+        if callable(close_sync):
+            try:
+                close_sync()
+            except Exception as e:
+                logger.warning(f"Failed to close remote connection synchronously: {e}")
+
+        try:
+            asyncio.run_coroutine_threadsafe(old_connection.close(), self.loop)
+        except Exception as e:
+            logger.warning(f"Failed to schedule remote connection close: {e}")
+
+    def contains(
+        self,
+        key: CacheEngineKey,
+        pin: bool = False,
+        deadline_ns: Optional[int] = None,
+    ) -> bool:
         if self.connection is None:
-            logger.warning("Connection is None in contains, returning False")
-            return False
+            self.init_connection()
+            if self.connection is None:
+                logger.warning("Connection is None in contains, returning False")
+                return False
+
+        timeout = None
+        if deadline_ns is not None:
+            remaining_ns = deadline_ns - time.perf_counter_ns()
+            if remaining_ns <= 0:
+                return False
+            timeout = remaining_ns / 1_000_000_000
 
         # For MLA worker id as 0 mode, use worker_id 0
         if self._mla_worker_id_as0_mode:
@@ -145,17 +180,33 @@ class RemoteBackend(StorageBackendInterface):
                 key.request_configs,
             )
 
+        future = None
         try:
-            if self.config.extra_config is not None and self.config.extra_config.get(
-                "use_exists_sync", False
+            assert self.connection is not None
+            if (
+                self.config.extra_config is not None
+                and self.config.extra_config.get("use_exists_sync", False)
+                and timeout is None
             ):
                 return self.connection.exists_sync(key)
             else:
                 future = asyncio.run_coroutine_threadsafe(
                     self.connection.exists(key), self.loop
                 )
-                res = future.result()
+                res = future.result(timeout=timeout)
                 return res
+        except TimeoutError:
+            logger.warning("Remote contains timed out before lookup deadline")
+            if future is not None:
+                future.cancel()
+            reset_on_timeout = True
+            if self.config.extra_config is not None:
+                reset_on_timeout = self.config.extra_config.get(
+                    "reset_remote_connection_on_exists_timeout", True
+                )
+            if reset_on_timeout:
+                self._mark_connection_failed()
+            return False
         except Exception as e:
             logger.warning(f"Remote connection failed in contains: {e}")
             logger.warning("Returning False")
@@ -171,12 +222,31 @@ class RemoteBackend(StorageBackendInterface):
         keys: List[CacheEngineKey],
         pin: bool = False,
         stop_after_first_not_exits: bool = True,
+        deadline_ns: Optional[int] = None,
     ) -> List[bool]:
+        if deadline_ns is not None:
+            contains_res = []
+            for key in keys:
+                if time.perf_counter_ns() >= deadline_ns:
+                    contains_res.extend([False] * (len(keys) - len(contains_res)))
+                    break
+                exists = self.contains(key, pin, deadline_ns=deadline_ns)
+                if exists:
+                    contains_res.append(True)
+                elif stop_after_first_not_exits:
+                    contains_res.extend([False] * (len(keys) - len(contains_res)))
+                    break
+                else:
+                    contains_res.append(False)
+            return contains_res
+
         if self.connection is None:
-            logger.warning(
-                "Connection is None in batched_contains, returning all False"
-            )
-            return [False] * len(keys)
+            self.init_connection()
+            if self.connection is None:
+                logger.warning(
+                    "Connection is None in batched_contains, returning all False"
+                )
+                return [False] * len(keys)
 
         if self._mla_worker_id_as0_mode:
             keys = [

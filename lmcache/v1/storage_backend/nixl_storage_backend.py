@@ -380,7 +380,12 @@ class NixlStorageBackend(AllocatorBackendInterface):
             nixl_config.backend_params,
         )
 
-    def contains(self, key: CacheEngineKey, pin: bool = False) -> bool:
+    def contains(
+        self,
+        key: CacheEngineKey,
+        pin: bool = False,
+        deadline_ns: Optional[int] = None,
+    ) -> bool:
         """
         Check whether key is in the storage backend.
 

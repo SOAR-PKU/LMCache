@@ -181,6 +181,13 @@ class RemoteConnector(metaclass=abc.ABCMeta):
         """
         raise NotImplementedError
 
+    def close_sync(self) -> None:
+        """
+        Best-effort synchronous close used by timeout recovery paths.
+        Connectors with blocking socket operations should override this method.
+        """
+        return None
+
     def support_ping(self) -> bool:
         """
         Check if the connector supports ping operation

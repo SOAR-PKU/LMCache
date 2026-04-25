@@ -54,6 +54,10 @@ from lmcache.v1.token_database import (
 logger = init_logger(__name__)
 
 
+def _deadline_expired(deadline_ns: Optional[int]) -> bool:
+    return deadline_ns is not None and time.perf_counter_ns() >= deadline_ns
+
+
 class CacheEngineEndSignal:
     pass
 
@@ -655,6 +659,7 @@ class LMCacheEngine:
         lookup_id: Optional[str] = None,
         pin: bool = False,
         request_configs: Optional[dict] = None,
+        deadline_ns: Optional[int] = None,
     ) -> int:
         """
         Checks the existence of KV cache of the tokens from the cache engine.
@@ -701,6 +706,8 @@ class LMCacheEngine:
             # TODO: support batched_contains when layerwise is enabled
             if self.use_layerwise:
                 for start, end, key in chunk_info_iterator:
+                    if _deadline_expired(deadline_ns):
+                        return res
                     assert isinstance(key, CacheEngineKey)
 
                     # TODO(Jiayi): Optimize by checking only the existence of the key
@@ -709,8 +716,13 @@ class LMCacheEngine:
 
                     found = False
                     for key_single_layer in key_all_layers:
+                        if _deadline_expired(deadline_ns):
+                            return res
                         if self.storage_manager.contains(
-                            key_single_layer, search_range, pin
+                            key_single_layer,
+                            search_range,
+                            pin,
+                            deadline_ns=deadline_ns,
                         ):
                             found = True
                     if found:
@@ -728,12 +740,21 @@ class LMCacheEngine:
                 chunk_info_list = []
                 keys = []
                 for chunk_info in chunk_info_iterator:
+                    if _deadline_expired(deadline_ns):
+                        break
                     assert isinstance(chunk_info[2], CacheEngineKey)
                     chunk_info_list.append(chunk_info)
                     keys.append(chunk_info[2])
 
+                if len(keys) == 0:
+                    return res
+
                 batched_contains_res = self.storage_manager.batched_contains(
-                    keys, search_range, pin, True
+                    keys,
+                    search_range,
+                    pin,
+                    True,
+                    deadline_ns=deadline_ns,
                 )
                 assert len(batched_contains_res) == len(chunk_info_list)
                 for (start, end, key), exists in zip(

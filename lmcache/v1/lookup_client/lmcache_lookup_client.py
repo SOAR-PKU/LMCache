@@ -3,6 +3,7 @@
 from typing import TYPE_CHECKING, Optional, Union
 import json
 import threading
+import time
 
 # Third Party
 import msgspec
@@ -66,6 +67,14 @@ class LMCacheLookupClient(LookupClientInterface):
 
         # Set timeout values from config
         timeout_ms = config.lookup_timeout_ms
+        self.lookup_timeout_ms = timeout_ms
+        self.lookup_lock = threading.Lock()
+        self.socket_paths: list[str] = []
+        self.socket_ranks: list[int] = []
+        extra_config = config.extra_config or {}
+        self.reset_lookup_socket_on_timeout = extra_config.get(
+            "reset_lookup_socket_on_timeout", True
+        )
 
         # NOTE: map from lookup_id (i.e., req_id) to req's status.
         # int indicates number of hit tokens.
@@ -82,19 +91,9 @@ class LMCacheLookupClient(LookupClientInterface):
                 f"lmcache lookup client connect to tp_rank {tp_rank} "
                 f"with socket path {socket_path}"
             )
-            socket = get_zmq_socket(
-                self.ctx,
-                socket_path,
-                "ipc",
-                zmq.REQ,
-                "connect",
-            )
-
-            # Set socket timeout during initialization
-            socket.setsockopt(zmq.RCVTIMEO, timeout_ms)
-            socket.setsockopt(zmq.SNDTIMEO, timeout_ms)
-
-            self.sockets.append(socket)
+            self.socket_paths.append(socket_path)
+            self.socket_ranks.append(tp_rank)
+            self.sockets.append(self._create_socket(socket_path))
 
         # First Party
         from lmcache.v1.token_database import (
@@ -109,6 +108,32 @@ class LMCacheLookupClient(LookupClientInterface):
             self.token_database = SegmentTokenDatabase(config, metadata)
         else:
             self.token_database = ChunkedTokenDatabase(config, metadata)
+
+    def _create_socket(self, socket_path: str):
+        socket = get_zmq_socket(
+            self.ctx,
+            socket_path,
+            "ipc",
+            zmq.REQ,
+            "connect",
+        )
+        socket.setsockopt(zmq.RCVTIMEO, self.lookup_timeout_ms)
+        socket.setsockopt(zmq.SNDTIMEO, self.lookup_timeout_ms)
+        return socket
+
+    def _reset_socket(self, index: int) -> None:
+        try:
+            self.sockets[index].close(linger=0)
+        except Exception as e:
+            logger.warning(f"Error closing lookup socket {index}: {e}")
+        self.sockets[index] = self._create_socket(self.socket_paths[index])
+
+    def _reset_sockets(self, indices) -> None:
+        for index in sorted(set(indices)):
+            self._reset_socket(index)
+
+    def _reset_all_sockets(self) -> None:
+        self._reset_sockets(range(len(self.sockets)))
 
     def lookup(
         self,
@@ -125,9 +150,7 @@ class LMCacheLookupClient(LookupClientInterface):
         if request_configs is not None and len(request_configs) != 0:
             request_configs_str = json.dumps(request_configs)
         request_configs_buf = request_configs_str.encode("utf-8")
-        ranks = self.tensor_parallel_size
-        if self.mla_lookup_server_worker_id >= 0:
-            ranks = 1
+        ranks = len(self.sockets)
 
         # NOTE(Jiayi): We cannot only send hashes when blending enabled
         # because the blender need the input embedding.
@@ -156,33 +179,51 @@ class LMCacheLookupClient(LookupClientInterface):
             ]
 
         results = []
-        try:
-            for i in range(ranks):
-                self.sockets[i].send_multipart(msg_buf, copy=False)
+        sent_indices = []
+        current_rank: Union[int, str] = "unknown"
+        with self.lookup_lock:
+            cached_num_hit_toks = self.reqs_status.get(lookup_id, None)
+            if cached_num_hit_toks is not None:
+                return cached_num_hit_toks
 
-            # TODO(Jiayi): we can use zmq poll to optimize a bit
-            for i in range(ranks):
-                resp = self.sockets[i].recv()
-                result = int.from_bytes(resp, "big")
-                results.append(result)
-        except zmq.Again:
-            logger.error(f"Timeout occurred for rank {i}")
-            return 0
-        except zmq.ZMQError as e:
-            logger.error(f"ZMQ error for rank {i}: {str(e)}")
-            return 0
+            deadline_ns = time.perf_counter_ns() + self.lookup_timeout_ms * 1_000_000
+            deadline_buf = deadline_ns.to_bytes(8, "big", signed=False)
+            msg_buf_with_deadline = [*msg_buf, deadline_buf]
 
-        assert len(results) == ranks
-        if len(set(results)) > 1:
-            logger.warning(
-                f"Lookup results (number of hit tokens) differ "
-                f"across tensor parallel ranks: {results}."
-            )
-        # NOTE: it is possible that the number of hit tokens is different
-        # across TP ranks, so we can use the minimum value as the
-        # number of hit tokens.
-        num_hit_toks = min(results)
-        self.reqs_status[lookup_id] = num_hit_toks
+            try:
+                for i in range(ranks):
+                    current_rank = self.socket_ranks[i]
+                    self.sockets[i].send_multipart(msg_buf_with_deadline, copy=False)
+                    sent_indices.append(i)
+
+                # TODO(Jiayi): we can use zmq poll to optimize a bit
+                for i in range(ranks):
+                    current_rank = self.socket_ranks[i]
+                    resp = self.sockets[i].recv()
+                    result = int.from_bytes(resp, "big")
+                    results.append(result)
+            except zmq.Again:
+                logger.error(f"Timeout occurred for rank {current_rank}")
+                if self.reset_lookup_socket_on_timeout:
+                    self._reset_sockets(sent_indices or range(ranks))
+                return 0
+            except zmq.ZMQError as e:
+                logger.error(f"ZMQ error for rank {current_rank}: {str(e)}")
+                if self.reset_lookup_socket_on_timeout:
+                    self._reset_sockets(sent_indices or range(ranks))
+                return 0
+
+            assert len(results) == ranks
+            if len(set(results)) > 1:
+                logger.warning(
+                    f"Lookup results (number of hit tokens) differ "
+                    f"across tensor parallel ranks: {results}."
+                )
+            # NOTE: it is possible that the number of hit tokens is different
+            # across TP ranks, so we can use the minimum value as the
+            # number of hit tokens.
+            num_hit_toks = min(results)
+            self.reqs_status[lookup_id] = num_hit_toks
 
         return num_hit_toks
 
@@ -228,41 +269,105 @@ class LMCacheLookupServer:
         )
 
         self.lmcache_engine = lmcache_engine
+        self.config = lmcache_engine.config
         self.running = True
 
         self.enable_blending = lmcache_engine.config.enable_blending
+        extra_config = self.config.extra_config or {}
+        self.lookup_deadline_reply_margin_ms = extra_config.get(
+            "lookup_deadline_reply_margin_ms", 5
+        )
+        self.abort_lookup_on_deadline = extra_config.get(
+            "abort_lookup_on_deadline", True
+        )
+        self.lookup_deadline_reply_margin_ns = int(
+            self.lookup_deadline_reply_margin_ms * 1_000_000
+        )
 
-        def process_request():
-            while self.running:
-                frames = self.socket.recv_multipart(copy=False)
-                lookup_id = frames[-2].bytes.decode("utf-8")
-                request_configs_str = frames[-1].bytes.decode("utf-8")
+        def parse_deadline(frames, expected_new_frame_count: int) -> Optional[int]:
+            if len(frames) >= expected_new_frame_count:
+                return int.from_bytes(frames[expected_new_frame_count - 1].bytes, "big")
+            return None
+
+        def build_server_deadline(deadline_ns: Optional[int]) -> Optional[int]:
+            if not self.abort_lookup_on_deadline:
+                return None
+            if deadline_ns is None:
+                return None
+            return max(0, deadline_ns - self.lookup_deadline_reply_margin_ns)
+
+        def handle_request(frames) -> int:
+            if not self.enable_blending:
+                hash_frames = frames[0]
+                offset_frames = frames[1]
+                lookup_id = frames[2].bytes.decode("utf-8")
+                request_configs_str = frames[3].bytes.decode("utf-8")
+                deadline_ns = parse_deadline(frames, 5)
                 request_configs = None
                 if request_configs_str != "":
                     request_configs = json.loads(request_configs_str)
-                if not self.enable_blending:
-                    hash_frames = frames[0]
-                    offset_frames = frames[1]
-                    hashes = self.decoder.decode(hash_frames)
-                    offsets = self.decoder.decode(offset_frames)
-                    result = self.lmcache_engine.lookup(
-                        hashes=hashes,
-                        offsets=offsets,
-                        lookup_id=lookup_id,
-                        pin=True,
-                        request_configs=request_configs,
-                    )
-                else:
-                    token_frames = frames[0]
-                    tokens = self.decoder.decode(token_frames)
-                    result = self.lmcache_engine.lookup(
-                        tokens=tokens,
-                        lookup_id=lookup_id,
-                        pin=True,
-                        request_configs=request_configs,
-                    )
-                response = result.to_bytes(4, "big")
-                self.socket.send(response)
+                server_deadline_ns = build_server_deadline(deadline_ns)
+                if (
+                    server_deadline_ns is not None
+                    and time.perf_counter_ns() >= server_deadline_ns
+                ):
+                    return 0
+
+                hashes = self.decoder.decode(hash_frames)
+                offsets = self.decoder.decode(offset_frames)
+                return self.lmcache_engine.lookup(
+                    hashes=hashes,
+                    offsets=offsets,
+                    lookup_id=lookup_id,
+                    pin=True,
+                    request_configs=request_configs,
+                    deadline_ns=server_deadline_ns,
+                )
+
+            token_frames = frames[0]
+            lookup_id = frames[1].bytes.decode("utf-8")
+            request_configs_str = frames[2].bytes.decode("utf-8")
+            deadline_ns = parse_deadline(frames, 4)
+            request_configs = None
+            if request_configs_str != "":
+                request_configs = json.loads(request_configs_str)
+            server_deadline_ns = build_server_deadline(deadline_ns)
+            if (
+                server_deadline_ns is not None
+                and time.perf_counter_ns() >= server_deadline_ns
+            ):
+                return 0
+
+            tokens = self.decoder.decode(token_frames)
+            return self.lmcache_engine.lookup(
+                tokens=tokens,
+                lookup_id=lookup_id,
+                pin=True,
+                request_configs=request_configs,
+                deadline_ns=server_deadline_ns,
+            )
+
+        def process_request():
+            while self.running:
+                try:
+                    frames = self.socket.recv_multipart(copy=False)
+                except zmq.ZMQError:
+                    if self.running:
+                        logger.exception("Lookup server failed to receive request")
+                    continue
+
+                try:
+                    result = handle_request(frames)
+                    response = result.to_bytes(4, "big")
+                except Exception:
+                    logger.exception("Lookup server failed to process request")
+                    response = (0).to_bytes(4, "big")
+
+                try:
+                    self.socket.send(response)
+                except zmq.ZMQError:
+                    if self.running:
+                        logger.exception("Lookup server failed to send response")
 
         logger.info(f"lmcache lookup server start on {socket_path}")
         self.thread = threading.Thread(target=process_request, daemon=True)

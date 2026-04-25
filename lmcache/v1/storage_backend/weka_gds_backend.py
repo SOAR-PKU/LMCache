@@ -245,7 +245,14 @@ class WekaGdsBackend(AllocatorBackendInterface):
     def __str__(self):
         return self.__class__.__name__
 
-    def contains(self, key: CacheEngineKey, pin: bool = False) -> bool:
+    def contains(
+        self,
+        key: CacheEngineKey,
+        pin: bool = False,
+        deadline_ns: Optional[int] = None,
+    ) -> bool:
+        if deadline_ns is not None and time.perf_counter_ns() >= deadline_ns:
+            return False
         # TODO(Serapheim): implement pin() semantics
         with self.hot_lock:
             res = key in self.hot_cache
