@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Generator, Optional, Union
 import os
 import time
@@ -73,7 +73,7 @@ if TYPE_CHECKING:
     from vllm.forward_context import ForwardContext
     from vllm.multimodal.inputs import PlaceholderRange
     from vllm.v1.core.kv_cache_manager import KVCacheManager
-    from vllm.v1.core.sched.output import NewRequestData
+    from vllm.v1.core.sched.output import MutableRequestData, NewRequestData
     from vllm.v1.request import Request
 
 logger = init_logger(__name__)
@@ -159,6 +159,9 @@ class RequestTracker:
     # Whether the request cache should be saved
     skip_save: bool = False
 
+    # Keep this last to preserve ordinary requests' positional constructor.
+    prompt_revision: int = 0
+
     @_lmcache_nvtx_annotate
     @staticmethod
     def from_new_request(
@@ -212,6 +215,7 @@ class RequestTracker:
             prompt_len=len(new_request.prompt_token_ids),
             token_ids=new_request.prompt_token_ids[:num_tokens_to_compute].copy(),
             allocated_block_ids=unfolded_block_ids,
+            prompt_revision=getattr(new_request, "prompt_revision", 0),
             num_saved_tokens=lmcache_cached_tokens,
             disagg_spec=disagg_spec,
             mm_hashes=mm_hashes,
@@ -219,6 +223,72 @@ class RequestTracker:
             skip_save=skip_save,
             request_configs=request_configs,
         )
+
+    def apply_prompt_update(self, update: "MutableRequestData") -> None:
+        """Apply a newer complete append-only prompt snapshot.
+
+        This advances the logical prompt/MM frontier only. ``token_ids`` still
+        represents scheduled progress, not GPU completion, and is extended by
+        :meth:`update` with only the tokens selected in this iteration.
+        """
+        revision = update.revision
+        if revision <= self.prompt_revision:
+            return
+
+        prompt_token_ids = update.prompt_token_ids
+        if len(prompt_token_ids) < self.prompt_len:
+            raise ValueError(
+                "Mutable LMCache prompt update cannot shorten the prompt: "
+                f"request={self.req_id!r}, old={self.prompt_len}, "
+                f"new={len(prompt_token_ids)}"
+            )
+        if len(self.token_ids) > self.prompt_len:
+            raise ValueError(
+                "Mutable LMCache prompt update arrived after decode started: "
+                f"request={self.req_id!r}"
+            )
+        known_prompt_tokens = len(self.token_ids)
+        if self.token_ids != prompt_token_ids[:known_prompt_tokens]:
+            raise ValueError(
+                "Mutable LMCache prompt update changed an already tracked prefix: "
+                f"request={self.req_id!r}"
+            )
+
+        mm_hashes, mm_positions = extract_mm_features(update, modify=True)
+        old_mm_hashes = self.mm_hashes or []
+        old_mm_positions = self.mm_positions or []
+        if len(old_mm_hashes) != len(old_mm_positions):
+            raise RuntimeError(
+                "LMCache tracker has mismatched multimodal metadata: "
+                f"request={self.req_id!r}"
+            )
+        if len(mm_hashes) != len(mm_positions):
+            raise ValueError(
+                "Mutable LMCache prompt update has mismatched multimodal "
+                f"metadata: request={self.req_id!r}"
+            )
+        old_mm_identity = [
+            (mm_hash, position.offset, position.length)
+            for mm_hash, position in zip(old_mm_hashes, old_mm_positions, strict=True)
+        ]
+        new_mm_identity = [
+            (mm_hash, position.offset, position.length)
+            for mm_hash, position in zip(mm_hashes, mm_positions, strict=True)
+        ]
+        if (
+            len(new_mm_identity) < len(old_mm_identity)
+            or new_mm_identity[: len(old_mm_identity)] != old_mm_identity
+        ):
+            raise ValueError(
+                "Mutable LMCache prompt update changed the multimodal prefix: "
+                f"request={self.req_id!r}"
+            )
+
+        self.prompt_len = len(prompt_token_ids)
+        self.prompt_revision = revision
+        self.mm_hashes = mm_hashes
+        self.mm_positions = mm_positions
+        self.is_decode_phase = False
 
     def update(
         self,
@@ -246,11 +316,9 @@ class RequestTracker:
             raise ValueError(f"Unsupported new_block_ids type {type(new_block_ids)}")
         self.allocated_block_ids.extend(new_block_ids)
 
-        # When a request is scheduled again, and the number of new tokens
-        # is 1 (excluding chunked prefill), the request is in decode phase.
-        # TODO: Need to further exclude the case of chunked prefill with 1 token.
-        if len(new_token_ids) == 1:
-            self.is_decode_phase = True
+        # One-token appends and one-token prefill chunks are still prefill.
+        # Decode starts only beyond the logical prompt frontier.
+        self.is_decode_phase = len(self.token_ids) > self.prompt_len
 
 
 @dataclass
@@ -1202,7 +1270,9 @@ class LMCacheConnectorV1Impl:
         self._requests_priority[request.request_id] = getattr(request, "priority", 0)
 
         token_override = getattr(request, "lmcache_lookup_token_ids", None)
-        token_ids = token_override if token_override is not None else request.prompt_token_ids
+        token_ids = (
+            token_override if token_override is not None else request.prompt_token_ids
+        )
 
         # If the request has multimodal hashes, apply them to the token ids
         mm_hashes, mm_positions = extract_mm_features(request)
@@ -1480,20 +1550,61 @@ class LMCacheConnectorV1Impl:
                     meta.add_request(req_meta)
             return meta
 
+        prompt_updates = getattr(cached_reqs, "prompt_updates", {}) or {}
+        resumed_req_ids = getattr(cached_reqs, "resumed_req_ids", set())
         for i, req_id in enumerate(cached_reqs.req_ids):
             request_tracker = self._request_trackers[req_id]
+            prompt_update = prompt_updates.get(req_id)
+            if prompt_update is not None:
+                request_tracker.apply_prompt_update(prompt_update)
             num_new_tokens = scheduler_output.num_scheduled_tokens[req_id]
-            if request := self._unfinished_requests.get(req_id):
-                num_current_tokens = len(request_tracker.token_ids)
-                new_token_ids = request.all_token_ids[
-                    num_current_tokens : num_current_tokens + num_new_tokens
-                ]
-            else:
+            request = self._unfinished_requests.get(req_id)
+            if request is None:
                 raise ValueError(
                     f"Request {req_id} is not in _unfinished_requests, "
                     f"but it is scheduled to be cached"
                 )
             new_block_ids = cached_reqs.new_block_ids[i]
+            load_spec = None
+            if req_id in resumed_req_ids and getattr(
+                request, "is_streaming_anchor", False
+            ):
+                # A resumed lane has a replacement block table and may have
+                # rolled back its computed prefix. Reconstruct from this step,
+                # never append blocks/tokens to the preempted allocation.
+                token_ids = cached_reqs.all_token_ids.get(req_id)
+                num_current_tokens = cached_reqs.num_computed_tokens[i]
+                endpoint = num_current_tokens + num_new_tokens
+                if (
+                    token_ids is None
+                    or len(token_ids) != request_tracker.prompt_len
+                    or token_ids[: len(request_tracker.token_ids)]
+                    != request_tracker.token_ids
+                    or not 0 <= num_current_tokens <= endpoint <= len(token_ids)
+                    or new_block_ids is None
+                ):
+                    raise ValueError(
+                        f"Invalid resumed streaming lane snapshot: request={req_id!r}"
+                    )
+                load_spec = self.load_specs.pop(req_id, None)
+                request_tracker = replace(
+                    request_tracker,
+                    token_ids=token_ids[:num_current_tokens].copy(),
+                    allocated_block_ids=[],
+                    # Previously saved entries may have been evicted. Only
+                    # the current lookup establishes a reusable cache prefix.
+                    num_saved_tokens=(
+                        load_spec.lmcache_cached_tokens if load_spec is not None else 0
+                    ),
+                )
+                self._request_trackers[req_id] = request_tracker
+                self._requests_priority.pop(req_id, None)
+                new_token_ids = token_ids[num_current_tokens:endpoint]
+            else:
+                num_current_tokens = len(request_tracker.token_ids)
+                new_token_ids = request.all_token_ids[
+                    num_current_tokens : num_current_tokens + num_new_tokens
+                ]
 
             request_tracker.update(new_token_ids, new_block_ids)
 
@@ -1501,7 +1612,7 @@ class LMCacheConnectorV1Impl:
                 request_tracker,
                 self._block_size,
                 self._lmcache_chunk_size,
-                load_spec=None,
+                load_spec=load_spec,
                 discard_partial_chunks=self._discard_partial_chunks,
                 save_decode_cache=self._save_decode_cache,
                 allow_skip_unfilled_tail_save=self._allow_skip_unfilled_tail_save,
