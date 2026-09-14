@@ -1240,6 +1240,22 @@ class LMCacheConnectorV1Impl:
     # Scheduler side APIs
     ####################
 
+    def supports_streaming_request_kv_release(self) -> bool:
+        """Advertise only the validated synchronous CPU-cache lane path.
+
+        Non-layerwise CPU stores synchronize their GPU source copies before
+        wait_for_save returns. Resumed lanes rebuild their tracker using the
+        replacement block table and the current cache lookup. Other modes
+        need separate transfer-fence and mutable-tracker validation.
+        """
+        return bool(
+            self.config.local_cpu
+            and not self.config.use_layerwise
+            and not self.config.enable_blending
+            and not self.config.enable_pd
+            and not self.config.enable_async_loading
+        )
+
     @_lmcache_nvtx_annotate
     def get_num_new_matched_tokens(
         self,
