@@ -41,6 +41,7 @@ import torch
 # First Party
 from lmcache import utils
 from lmcache.config import LMCacheEngineMetadata
+from lmcache.integration.vllm.lane_metadata import LaneTokenCache
 from lmcache.integration.vllm.utils import (
     ENGINE_NAME,
     apply_mm_hashes_to_token_ids,
@@ -159,8 +160,11 @@ class RequestTracker:
     # Whether the request cache should be saved
     skip_save: bool = False
 
-    # Keep this last to preserve ordinary requests' positional constructor.
+    # Append optional fields to preserve ordinary requests' positional constructor.
     prompt_revision: int = 0
+
+    # Derived CPU keys only. This does not own GPU blocks or cache-hit results.
+    lane_token_cache: Optional[LaneTokenCache] = field(default=None, repr=False)
 
     @_lmcache_nvtx_annotate
     @staticmethod
@@ -425,7 +429,11 @@ class ReqMeta:
         token_ids = input_token_ids[:num_tokens_to_save]
 
         # If the request has multimodal hashes, apply them to the token ids
-        if tracker.mm_hashes:
+        if tracker.lane_token_cache is not None:
+            token_ids = tracker.lane_token_cache.get_token_ids(
+                token_ids, tracker.mm_hashes or [], tracker.mm_positions or []
+            )
+        elif tracker.mm_hashes:
             # TODO: Optimize this
             token_ids = torch.tensor(token_ids)
             assert tracker.mm_positions is not None, (
@@ -739,6 +747,10 @@ class LMCacheConnectorV1Impl:
 
         # request_id -> full_token_ids
         self._request_trackers: dict[str, RequestTracker] = {}
+        self._lane_token_caches: dict[str, LaneTokenCache] = {}
+        self._lane_metadata_cache_enabled = os.getenv(
+            "LMCACHE_STREAMING_LANE_METADATA_CACHE", "1"
+        ).lower() not in ("0", "false", "no", "off")
         self._force_save_requests: dict[str, ReqMeta] = {}
 
         # Whether to discard partial chunks
@@ -1292,7 +1304,20 @@ class LMCacheConnectorV1Impl:
 
         # If the request has multimodal hashes, apply them to the token ids
         mm_hashes, mm_positions = extract_mm_features(request)
-        if token_override is None and mm_hashes and mm_positions:
+        lane_token_cache = None
+        if (
+            token_override is None
+            and getattr(request, "is_streaming_anchor", False)
+            and getattr(self, "_lane_metadata_cache_enabled", False)
+        ):
+            lane_token_cache = self._lane_token_caches.get(request.request_id)
+            if lane_token_cache is None:
+                lane_token_cache = LaneTokenCache()
+                self._lane_token_caches[request.request_id] = lane_token_cache
+            token_ids = lane_token_cache.get_token_ids(
+                token_ids, mm_hashes, mm_positions
+            )
+        elif token_override is None and mm_hashes and mm_positions:
             # TODO(Jiayi): Optimize this
             token_ids = torch.tensor(request.prompt_token_ids)
             apply_mm_hashes_to_token_ids(token_ids, mm_hashes, mm_positions)
@@ -1305,11 +1330,20 @@ class LMCacheConnectorV1Impl:
 
         lookup_id = request.request_id
 
-        num_external_hit_tokens = self.lookup_client.lookup(
-            token_ids,
-            lookup_id=lookup_id,
-            request_configs=request_configs,
-        )
+        cached_lookup = getattr(self.lookup_client, "lookup_with_token_cache", None)
+        if lane_token_cache is not None and cached_lookup is not None:
+            num_external_hit_tokens = cached_lookup(
+                token_ids,
+                lookup_id=lookup_id,
+                request_configs=request_configs,
+                token_hash_cache=lane_token_cache.hash_cache,
+            )
+        else:
+            num_external_hit_tokens = self.lookup_client.lookup(
+                token_ids,
+                lookup_id=lookup_id,
+                request_configs=request_configs,
+            )
 
         if num_external_hit_tokens is None:
             request.lmcache_hit_tokens = 0
@@ -1504,6 +1538,7 @@ class LMCacheConnectorV1Impl:
         for finished_req_id in scheduler_output.finished_req_ids:
             self._request_trackers.pop(finished_req_id, None)
             self._unfinished_requests.pop(finished_req_id, None)
+            getattr(self, "_lane_token_caches", {}).pop(finished_req_id, None)
 
         for request in scheduler_output.scheduled_new_reqs:
             # Right now, we only load KV for new requests
@@ -1530,6 +1565,9 @@ class LMCacheConnectorV1Impl:
                 skip_save,
             )
             self._request_trackers[request.req_id] = request_tracker
+            request_tracker.lane_token_cache = getattr(
+                self, "_lane_token_caches", {}
+            ).get(request.req_id)
 
             req_meta = ReqMeta.from_request_tracker(
                 request_tracker,
@@ -1644,6 +1682,7 @@ class LMCacheConnectorV1Impl:
         request: "Request",
         block_ids: list[int],
     ) -> tuple[bool, Optional[dict[str, Any]]]:
+        getattr(self, "_lane_token_caches", {}).pop(request.request_id, None)
         params = (
             request.kv_transfer_params
             if hasattr(request, "kv_transfer_params")

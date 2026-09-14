@@ -12,6 +12,7 @@ import zmq
 
 # First Party
 from lmcache.integration.vllm.utils import create_lmcache_metadata
+from lmcache.integration.vllm.lane_metadata import LaneTokenHashCache
 from lmcache.logging import init_logger
 from lmcache.v1.cache_engine import LMCacheEngine
 from lmcache.v1.lookup_client.abstract_client import LookupClientInterface
@@ -140,6 +141,7 @@ class LMCacheLookupClient(LookupClientInterface):
         token_ids: Union[torch.Tensor, list[int]],
         lookup_id: str,
         request_configs: Optional[dict] = None,
+        token_hash_cache: Optional[LaneTokenHashCache] = None,
     ) -> Optional[int]:
         cached_num_hit_toks = self.reqs_status.get(lookup_id, None)
         if cached_num_hit_toks is not None:
@@ -155,13 +157,18 @@ class LMCacheLookupClient(LookupClientInterface):
         # NOTE(Jiayi): We cannot only send hashes when blending enabled
         # because the blender need the input embedding.
         if not self.enable_blending:
-            hashes = []
-            offsets = []
-            for start, end, key in self.token_database.process_tokens(
-                token_ids, make_key=False
-            ):
-                hashes.append(key)
-                offsets.append(end - start)
+            if token_hash_cache is not None and isinstance(token_ids, list):
+                hashes, offsets = token_hash_cache.get_chunks(
+                    token_ids, self.token_database
+                )
+            else:
+                hashes = []
+                offsets = []
+                for start, end, key in self.token_database.process_tokens(
+                    token_ids, make_key=False
+                ):
+                    hashes.append(key)
+                    offsets.append(end - start)
             hash_buf = self.encoder.encode(hashes)
             offset_buf = self.encoder.encode(offsets)
             msg_buf = [
@@ -226,6 +233,18 @@ class LMCacheLookupClient(LookupClientInterface):
             self.reqs_status[lookup_id] = num_hit_toks
 
         return num_hit_toks
+
+    def lookup_with_token_cache(
+        self,
+        token_ids: list[int],
+        lookup_id: str,
+        request_configs: Optional[dict],
+        token_hash_cache: LaneTokenHashCache,
+    ) -> Optional[int]:
+        """Cache key construction only; retain the normal fresh-presence RPC."""
+        return self.lookup(
+            token_ids, lookup_id, request_configs, token_hash_cache=token_hash_cache
+        )
 
     def clear_lookup_status(self, lookup_id: str) -> None:
         self.reqs_status.pop(lookup_id, None)
